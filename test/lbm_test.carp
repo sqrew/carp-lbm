@@ -1,0 +1,186 @@
+;; =============================================================================
+;; carp-lbm / test/lbm_test.carp
+;; `--log-memory` + Live Radeon RX 580 Verification Suite for `carp-lbm`:
+;;   1. `D3Q19` 4th-Order Lattice Isotropy (`c_s^2 = 1/3`) & `i16` Q2.14 Deviation Codec
+;;   2. `FVM <-> LBM` Chapman-Enskog Prolongation (`grad u`) & Exact Conservative Face Flux
+;;   3. Sparse `FOLD_BIT` `32^3` Acoustic Shockwave, Dynamic Frontier Unfolding,
+;;      18-Link `solid_lo/hi` Halfway Bounce-Back Force, Mass Conservation & Calm Re-Folding
+;;   4. High-Reynolds (`tau_0 = 0.510`) Smagorinsky-LES + Guo Body-Force Wake Vorticity
+;;   5. Live Radeon RX 580 `WGPU.carp` Pipeline Compilation of All `LbmWGSL` Compute Kernels!
+;; =============================================================================
+
+(load "Test.carp")
+(load "WGPU.carp")
+(use Test)
+(load "../carp-lbm.carp")
+
+(use Double)
+(use Vector3)
+
+(defn assert-lbm-wgsl [ctx state wgsl label]
+  (match (WGPU.create-pipeline ctx wgsl "cs_main")
+    (Result.Error e)
+      (do
+        (IO.println &(String.concat &[@"WGSL error [" (String.copy label) @"]: " e]))
+        (Test.assert-true state false label))
+    (Result.Success pipe)
+      (do
+        (WGPU.free-pipeline pipe)
+        (Test.assert-true state true label))))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; -----------------------------------------------------------------------
+      ;; 1. `D3Q19` Lattice Isotropy & `i16` Q2.14 Resting Deviation Codec
+      ;; -----------------------------------------------------------------------
+      (let [iso-err  (LbmCodec.weights-isotropy-error)
+            rest-err (LbmCodec.resting-codec-error)
+            f30      (LbmCodec.encode-folded-eq 9 1.25)
+            r-dec    (LbmCodec.decode-folded-rho f30)]
+        (do
+          (set! state (Test.assert-true &state (< iso-err 0.000002)
+                        "D3Q19 weights satisfy sum(w_i)=1 and sum(w_i e_a e_b)=(1/3)delta_ab"))
+          (set! state (Test.assert-true &state (< rest-err 0.00001)
+                        "i16 Q2.14 deviation codec encodes resting equilibrium (rho=1, u=0) at exact df=0"))
+          (set! state (Test.assert-true &state (< (Double.abs (- r-dec 1.25)) 0.0002)
+                        "FOLD_BIT equilibrium payload30 roundtrips density rho=1.25 cleanly"))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 2. `FVM <-> LBM` Chapman-Enskog Prolongation & Exact Brick-Face Flux
+      ;; -----------------------------------------------------------------------
+      (let [vel    (Vector3.init 0.14 -0.09 0.06)
+            ce-err (LbmCoupler.chapman-enskog-roundtrip-error 1.18 &vel 0.62)
+            fx-pos (LbmCoupler.face-mass-flux 1.20 &vel 0 1)
+            fx-neg (LbmCoupler.face-mass-flux 1.20 &vel 0 -1)
+            fy-pos (LbmCoupler.face-mass-flux 1.20 &vel 1 1)]
+        (do
+          (set! state (Test.assert-true &state (< ce-err 0.0005)
+                        "Chapman-Enskog FVM->LBM prolongation + i16 pack/unpack recovers (rho, u) to < 5e-4"))
+          (set! state (Test.assert-true &state (< (Double.abs (- fx-pos (* 1.20 0.14))) 0.0001)
+                        "Conservative LBM->FVM +X face flux matches exact continuum rho * u_x"))
+          (set! state (Test.assert-true &state (< (Double.abs (+ fx-pos fx-neg)) 0.000001)
+                        "Opposite +X and -X LBM face fluxes cancel to machine precision (zero seam leak)"))
+          (set! state (Test.assert-true &state (< (Double.abs (- fy-pos (* 1.20 -0.09))) 0.0001)
+                        "Conservative LBM->FVM +Y face flux matches exact continuum rho * u_y"))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 3. Sparse `FOLD_BIT` `32^3` Shockwave, Dynamic Frontier Unfolding,
+      ;;    18-Link `solid_lo/hi` Bounce-Back Force, Mass Conservation & Re-Folding!
+      ;; -----------------------------------------------------------------------
+      (let [pool (SparseLbm64.new-pool 1024)
+            blas (SparseLbm64.new-blas &pool 32)
+            zvel (Vector3.init 0.0 0.0 0.0)
+            pvel (Vector3.init 0.14 0.0 0.0)]
+        (do
+          (SparseLbm64.fill-folded-equilibrium! &blas &pool 9 1.0)
+          (set! state (Test.assert-equal &state 0 (RingPool.live-count &pool)
+                        "32^3 SparseLbm64 starts 100% inline FOLD_BIT folded (0 RingPool slots!)"))
+          (set! state (Test.assert-equal &state 512 (PyramidBlas64.folded-brick-count &blas)
+                        "All 512 4x4x4 bricks in 32^3 domain start FOLD_BIT folded"))
+
+          ;; Stamp solid obstacle sphere at (21, 16, 16) and acoustic blast at (13, 16, 16)
+          (SparseLbm64.mark-solid-sphere! &blas &pool 21.0 16.0 16.0 2.6)
+          (SparseLbm64.inject-sphere-pulse! &blas &pool 13.0 16.0 16.0 3.2 0.38 &pvel 9)
+
+          (let [live0  (RingPool.live-count &pool)
+                m0     (SparseLbm64.total-mass &blas &pool)
+                max-fx 0.0]
+            (do
+              (set! state (Test.assert-true &state (and (> live0 0) (< live0 72))
+                            "Initial obstacle + blast unfolds < 15% of 512 bricks (> 85% still 0-byte FOLD_BIT!)"))
+              (for [s 0 18]
+                (let [wf (SparseLbm64.step! &blas &pool 0.62 0.08 0.0 &zvel 0.004)]
+                  (when (> @(Vector3.x &wf) max-fx)
+                    (set! max-fx @(Vector3.x &wf)))))
+              (let [live1   (RingPool.live-count &pool)
+                    m1      (SparseLbm64.total-mass &blas &pool)
+                    rel-err (/ (Double.abs (- m1 m0)) m0)
+                    probe   (SparseLbm64.read-moments &blas &pool 17 16 16)]
+                (do
+                  (set! state (Test.assert-true &state (> live1 live0)
+                                "Expanding c_s=1/sqrt(3) shockwave dynamically wakes frontier FOLD_BIT bricks"))
+                  (set! state (Test.assert-true &state (> max-fx 0.05)
+                                "18-link solid_lo/hi halfway bounce-back transfers +X hydrodynamic impulse to obstacle"))
+                  (set! state (Test.assert-true &state (> (Double.abs (- @(Array.unsafe-nth &probe 0) 1.0)) 0.001)
+                                "Acoustic wave reaches mid-channel probe cell (17, 16, 16)"))
+                  (set! state (Test.assert-true &state (< rel-err 0.0015)
+                                "Sparse D3Q19 pull-collide + 18-link bounce-back conserves total mass across folded/unfolded bricks"))))))
+
+          (PyramidBlas64.clear! &blas &pool)
+          (set! state (Test.assert-equal &state 0 (RingPool.live-count &pool)
+                        "32^3 SparseLbm64 RingPool freed cleanly to 0 slots"))))
+
+      ;; Calm brick re-folding test (`RingPool` slot recycled back to `FOLD_BIT`!)
+      (let [pool2 (SparseLbm64.new-pool 128)
+            blas2 (SparseLbm64.new-blas &pool2 16)
+            zvel  (Vector3.init 0.0 0.0 0.0)]
+        (do
+          (SparseLbm64.fill-folded-equilibrium! &blas2 &pool2 9 1.0)
+          (SparseLbm64.inject-sphere-pulse! &blas2 &pool2 8.0 8.0 8.0 2.5 0.0004 &zvel 9)
+          (let [live-before (RingPool.live-count &pool2)
+                re-folded   (SparseLbm64.try-fold-calm-bricks! &blas2 &pool2 0.002)
+                live-after  (RingPool.live-count &pool2)]
+            (do
+              (set! state (Test.assert-true &state (> live-before 0)
+                            "Micro-perturbation unfolded central bricks"))
+              (set! state (Test.assert-equal &state live-before re-folded
+                            "Calm bricks recycle back into inline FOLD_BIT entries"))
+              (set! state (Test.assert-equal &state 0 live-after
+                            "Re-folding frees 100% of calm RingPool slots"))))
+          (PyramidBlas64.clear! &blas2 &pool2)))
+
+      ;; -----------------------------------------------------------------------
+      ;; 4. High-Reynolds (`tau_0 = 0.510`) Smagorinsky-LES Flow Past Solid Sphere
+      ;; -----------------------------------------------------------------------
+      (let [pool3 (SparseLbm64.new-pool 256)
+            blas3 (SparseLbm64.new-blas &pool3 16)
+            drive (Vector3.init 0.0045 0.0005 0.0)]
+        (do
+          (SparseLbm64.fill-folded-equilibrium! &blas3 &pool3 9 1.0)
+          ;; Unfold all 64 bricks of the 16^3 wind tunnel & stamp solid sphere obstacle
+          (for [bz 0 4]
+            (for [by 0 4]
+              (for [bx 0 4]
+                (ignore (SparseLbm64.unfold-brick! &blas3 &pool3 bx by bz)))))
+          (SparseLbm64.mark-solid-sphere! &blas3 &pool3 6.5 8.0 8.0 2.2)
+
+          (let [drag-x 0.0]
+            (do
+              (for [s 0 28]
+                (let [wf (SparseLbm64.step! &blas3 &pool3 0.510 0.12 0.0 &drive 0.0)]
+                  (set! drag-x @(Vector3.x &wf))))
+              (let [vort (SparseLbm64.max-vorticity &blas3 &pool3)
+                    wake (SparseLbm64.read-moments &blas3 &pool3 11 8 8)
+                    rw   @(Array.unsafe-nth &wake 0)]
+                (do
+                  (set! state (Test.assert-true &state (and (> rw 0.5) (< rw 1.8))
+                                "Smagorinsky LES remains strictly positive & bounded at high-Re tau_0 = 0.510"))
+                  (set! state (Test.assert-true &state (> drag-x 0.02)
+                                "Guo body-forced wind tunnel develops steady +X hydrodynamic drag on sphere"))
+                  (set! state (Test.assert-true &state (> vort 0.008)
+                                "High-Re flow past 18-link bounce-back sphere sheds 3D rotational wake vorticity"))))))
+          (PyramidBlas64.clear! &blas3 &pool3)
+          (set! state (Test.assert-equal &state 0 (RingPool.live-count &pool3)
+                        "Wind-tunnel RingPool freed cleanly"))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 5. Live Radeon RX 580 `WGPU.carp` Pipeline Compilation Check!
+      ;; -----------------------------------------------------------------------
+      (let [step-wgsl    (LbmWGSL.sparse-brick-step-wgsl)
+            coupler-wgsl (LbmWGSL.hybrid-fvm-lbm-coupler-wgsl)]
+        (match (WGPU.create-context)
+          (Result.Error e)
+            (do
+              (IO.println &(String.concat &[@"WGPU context error: " e]))
+              (set! state (Test.assert-true &state false "WGPU context creation must succeed on RX 580")))
+          (Result.Success ctx)
+            (do
+              (set! state (assert-lbm-wgsl ctx &state &step-wgsl
+                            "LbmWGSL.sparse-brick-step-wgsl (uniform 6x6x6 LDS barrier) compiles on RX 580"))
+              (set! state (assert-lbm-wgsl ctx &state &coupler-wgsl
+                            "LbmWGSL.hybrid-fvm-lbm-coupler-wgsl compiles on RX 580"))
+              (WGPU.free-context ctx))))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))

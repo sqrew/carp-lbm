@@ -1,0 +1,362 @@
+;; =============================================================================
+;; carp-lbm / lbm_solver.carp
+;; Sparse Folded-Brick `D3Q19` Lattice Boltzmann & `FVM <-> LBM` Multiscale Coupler
+;;   - `LbmCodec`    : `i16` Q2.14 deviation codec (`10 u32` / active cell, `FOLD_BIT` when calm)
+;;   - `LbmCoupler`  : Exact Chapman-Enskog `FVM -> LBM` prolongation & conservative `LBM -> FVM` flux
+;;   - `SparseLbm64` : `PyramidBlas64` (`cell-words == 10`) + `RingPool` sparse folded-brick solver
+;;                     with 18-link `solid_lo/hi` halfway bounce-back, Smagorinsky LES, Shan-Chen
+;;                     cohesion, dynamic wavefront unfolding, and calm-brick `FOLD_BIT` recycling!
+;; =============================================================================
+
+(load-once "Vector.carp")
+(load-once "../carp-blas/carp-blas.carp")
+(relative-include "lbm_bits.h")
+
+(use Double)
+(use Vector3)
+
+(deftemplate clbm-encode-fold-c (Fn [Int Double] Uint32)
+  "uint32_t $NAME(int mat_id, double rho)"
+  "$DECL { return clbm_encode_folded_eq((uint32_t)mat_id, (float)rho); }")
+
+(deftemplate clbm-decode-fold-rho-c (Fn [Uint32] Double)
+  "double $NAME(uint32_t p30)"
+  "$DECL { return (double)clbm_decode_folded_rho(p30); }")
+
+(deftemplate clbm-weights-isotropy-err-c (Fn [] Double)
+  "double $NAME(void)"
+  "$DECL {
+      double wsum = 0.0;
+      double c2x = 0.0, c2y = 0.0, c2z = 0.0, cxy = 0.0;
+      for (int i = 0; i < 19; i++) {
+          wsum += (double)CLBM_W[i];
+          c2x  += (double)CLBM_W[i] * (double)(CLBM_EX[i] * CLBM_EX[i]);
+          c2y  += (double)CLBM_W[i] * (double)(CLBM_EY[i] * CLBM_EY[i]);
+          c2z  += (double)CLBM_W[i] * (double)(CLBM_EZ[i] * CLBM_EZ[i]);
+          cxy  += (double)CLBM_W[i] * (double)(CLBM_EX[i] * CLBM_EY[i]);
+      }
+      return fabs(wsum - 1.0)
+           + fabs(c2x - (1.0 / 3.0))
+           + fabs(c2y - (1.0 / 3.0))
+           + fabs(c2z - (1.0 / 3.0))
+           + fabs(cxy);
+  }")
+
+(deftemplate clbm-resting-codec-err-c (Fn [] Double)
+  "double $NAME(void)"
+  "$DECL {
+      float f0[19], f1[19];
+      for (int i = 0; i < 19; i++) f0[i] = clbm_feq(i, 1.0f, 0.0f, 0.0f, 0.0f);
+      uint32_t w10[10];
+      clbm_pack_cell_i16(f0, 255u, CLBM_CELL_FLUID, 9u, w10);
+      double zero_pen = 0.0;
+      for (int k = 0; k < 9; k++) if (w10[k] != 0u) zero_pen += 1.0;
+      if ((w10[9] & 0xFFFFu) != 0u) zero_pen += 1.0;
+      uint8_t fill = 0u, st = 0u, mat = 0u;
+      clbm_unpack_cell_i16(w10, f1, &fill, &st, &mat);
+      float rho = 0.0f, ux = 0.0f, uy = 0.0f, uz = 0.0f;
+      clbm_moments(f1, 0.0f, 0.0f, 0.0f, &rho, &ux, &uy, &uz);
+      if (fill != 255u || st != CLBM_CELL_FLUID || mat != 9u) zero_pen += 1.0;
+      return zero_pen + fabs((double)rho - 1.0) + fabs((double)ux) + fabs((double)uy) + fabs((double)uz);
+  }")
+
+(deftemplate clbm-ce-roundtrip-err-c (Fn [Double Double Double Double Double] Double)
+  "double $NAME(double rho, double ux, double uy, double uz, double tau)"
+  "$DECL {
+      float gu[9] = { 0.015f, -0.020f, 0.005f,
+                      0.010f, -0.010f, 0.008f,
+                     -0.004f,  0.012f, -0.005f };
+      float f[19], f2[19];
+      clbm_fvm_to_lbm_chapman_enskog((float)rho, (float)ux, (float)uy, (float)uz, (float)tau, gu, f);
+      uint32_t w10[10];
+      clbm_pack_cell_i16(f, 255u, CLBM_CELL_FLUID, 9u, w10);
+      clbm_unpack_cell_i16(w10, f2, NULL, NULL, NULL);
+      float r_out, ux_out, uy_out, uz_out;
+      clbm_moments(f2, 0.0f, 0.0f, 0.0f, &r_out, &ux_out, &uy_out, &uz_out);
+      return fabs((double)r_out  - rho)
+           + fabs((double)ux_out - ux)
+           + fabs((double)uy_out - uy)
+           + fabs((double)uz_out - uz);
+  }")
+
+(deftemplate clbm-face-flux-c (Fn [Double Double Double Double Int Int] Double)
+  "double $NAME(double rho, double ux, double uy, double uz, int axis, int sign)"
+  "$DECL {
+      float f[19];
+      for (int i = 0; i < 19; i++) f[i] = clbm_feq(i, (float)rho, (float)ux, (float)uy, (float)uz);
+      float mf = 0.0f, pf[3] = {0.0f, 0.0f, 0.0f};
+      clbm_face_fvm_flux(f, axis, sign, &mf, pf);
+      return (double)mf;
+  }")
+
+(deftemplate clbm-init-unfolded-slot-c (Fn [(Ptr Uint32) (Ptr Uint32) Int Uint32] ())
+  "void $NAME(uint32_t* hdr, uint32_t* pool, int pid, uint32_t p30)"
+  "$DECL { clbm_init_unfolded_slot_from_fold(hdr, pool, pid, p30); }")
+
+(deftemplate clbm-write-slot-cell-c (Fn [(Ptr Uint32) (Ptr Uint32) Int Int Bool Double Double Double Double Int] ())
+  "void $NAME(uint32_t* hdr, uint32_t* pool, int pid, int bit, bool sol, double r, double ux, double uy, double uz, int mat)"
+  "$DECL { clbm_write_slot_cell_state(hdr, pool, pid, bit, sol, (float)r, (float)ux, (float)uy, (float)uz, (uint8_t)mat); }")
+
+(deftemplate clbm-can-fold-calm-c (Fn [(Ptr Uint32) (Ptr Uint32) Int Double (Ptr Uint32)] Int)
+  "int $NAME(uint32_t* hdr, uint32_t* pool, int pid, double eps, uint32_t* out_p30)"
+  "$DECL { return clbm_slot_can_fold_calm(hdr, pool, pid, (float)eps, out_p30); }")
+
+(deftemplate clbm-sum-mass-c (Fn [Int Int (Ptr Uint32) (Ptr Uint32) (Ptr Uint32)] Double)
+  "double $NAME(int dim, int bdim, uint32_t* dir, uint32_t* hdr, uint32_t* pool)"
+  "$DECL { return clbm_sum_pyramid_mass(dim, bdim, dir, hdr, pool); }")
+
+(deftemplate clbm-find-wake-c (Fn [Int Int (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Double (Ptr Int) Int] Int)
+  "int $NAME(int dim, int bdim, uint32_t* dir, uint32_t* hdr, uint32_t* pool, double eps, int* out_b, int max_out)"
+  "$DECL { return clbm_find_wake_folded_bricks(dim, bdim, dir, hdr, pool, (float)eps, out_b, max_out); }")
+
+(deftemplate clbm-step-sparse-c (Fn [Int Int (Ptr Uint32) (Ptr Uint32) (Ptr Uint32)
+                                     Double Double Double Double Double Double (Ptr Double)] ())
+  "void $NAME(int dim, int bdim, uint32_t* dir, uint32_t* hdr, uint32_t* pool,
+              double tau0, double c_smag, double g_sc, double gx, double gy, double gz, double* out_wf)"
+  "$DECL { clbm_step_sparse_bricks_c(dim, bdim, dir, hdr, pool, (float)tau0, (float)c_smag, (float)g_sc, (float)gx, (float)gy, (float)gz, out_wf); }")
+
+(deftemplate clbm-max-vorticity-c (Fn [Int Int (Ptr Uint32) (Ptr Uint32) (Ptr Uint32)] Double)
+  "double $NAME(int dim, int bdim, uint32_t* dir, uint32_t* hdr, uint32_t* pool)"
+  "$DECL { return clbm_max_vorticity_c(dim, bdim, dir, hdr, pool); }")
+
+(deftemplate clbm-read-moments-c (Fn [Int Int (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Int (Ptr Double)] ())
+  "void $NAME(int dim, int bdim, uint32_t* dir, uint32_t* hdr, uint32_t* pool, int vx, int vy, int vz, double* out4)"
+  "$DECL {
+      float f[19], r = 1.0f, ux = 0.0f, uy = 0.0f, uz = 0.0f;
+      clbm_read_pyramid_cell(dim, bdim, dir, hdr, pool, vx, vy, vz, f);
+      clbm_moments(f, 0.0f, 0.0f, 0.0f, &r, &ux, &uy, &uz);
+      out4[0] = (double)r;
+      out4[1] = (double)ux;
+      out4[2] = (double)uy;
+      out4[3] = (double)uz;
+  }")
+
+(defmodule LbmCodec
+  (defn encode-folded-eq [mat-id rho]
+    (clbm-encode-fold-c mat-id rho))
+
+  (defn decode-folded-rho [payload30]
+    (clbm-decode-fold-rho-c payload30))
+
+  (defn weights-isotropy-error []
+    (clbm-weights-isotropy-err-c))
+
+  (defn resting-codec-error []
+    (clbm-resting-codec-err-c))
+)
+
+(defmodule LbmCoupler
+  ;; Prolong macroscopic FVM `(rho, vel, grad_u)` via Chapman-Enskog -> `i16` Q2.14 pack/unpack ->
+  ;; upward `clbm_moments` restriction, returning total `|drho| + |du|` roundtrip error!
+  (defn chapman-enskog-roundtrip-error [rho vel tau]
+    (clbm-ce-roundtrip-err-c
+      rho @(Vector3.x vel) @(Vector3.y vel) @(Vector3.z vel) tau))
+
+  ;; Exact conservative `LBM -> FVM` brick-face net mass flux across `axis` (`0=X, 1=Y, 2=Z`), `sign` (`+1/-1`)
+  (defn face-mass-flux [rho vel axis sign]
+    (clbm-face-flux-c
+      rho @(Vector3.x vel) @(Vector3.y vel) @(Vector3.z vel) axis sign))
+)
+
+(defmodule SparseLbm64
+  (defn- u32-z [] (Uint32.from-long 0l))
+
+  ;; Allocate a `RingPool` sized for `64 * 10 = 640` `u32` words (`2,560 bytes`) per active `4x4x4` `D3Q19` brick
+  (defn new-pool [max-active-bricks]
+    (RingPool.new 640 max-active-bricks))
+
+  (defn new-blas [ring-pool requested-dim]
+    (PyramidBlas64.new ring-pool requested-dim 10))
+
+  ;; Fill the entire `dim^3` domain with uniform calm equilibrium `f_i = w_i * rho0` (`0` `RingPool` slots!)
+  (defn fill-folded-equilibrium! [blas ring-pool mat-id rho0]
+    (PyramidBlas64.fill-uniform-folded!
+      blas ring-pool
+      (clbm-encode-fold-c mat-id rho0)))
+
+  ;; Unfold brick `(bx, by, bz)` from `FOLD_BIT` equilibrium into an active 10-word/cell `RingPool` slot!
+  (defn unfold-brick! [blas ring-pool bx by bz]
+    (let [bd @(PyramidBlas64.bdim blas)]
+      (if (or (< bx 0) (or (< by 0) (or (< bz 0) (or (>= bx bd) (or (>= by bd) (>= bz bd))))))
+        0
+        (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+              slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+              z    (u32-z)]
+          (if (and (not (Uint32.= slot z)) (not (cblas-fold? slot)))
+            (cblas-payload-int slot)
+            (let [p30 (if (cblas-fold? slot)
+                        (cblas-payload30 slot)
+                        (clbm-encode-fold-c 9 1.0))
+                  pid (RingPool.alloc! ring-pool)]
+              (if (= pid 0)
+                0
+                (do
+                  (clbm-init-unfolded-slot-c
+                    (cslab-arr-ptr (PyramidBlas64.headers blas))
+                    (RingPool.raw-ptr ring-pool)
+                    pid p30)
+                  ;; Mark s1/s2 occupancy via folded-brick setter first if slot was 0, then store `pid`
+                  (when (Uint32.= slot z)
+                    (PyramidBlas64.set-folded-brick! blas ring-pool bx by bz p30))
+                  (Array.aset! (PyramidBlas64.dir blas) bi (cslab-i2u pid))
+                  pid))))))))
+
+  ;; Set a single voxel `(vx, vy, vz)` to either a `solid_lo/hi` bounce-back wall or kinetic `f_i^eq(rho, vel)`
+  (defn set-voxel-state! [blas ring-pool vx vy vz is-solid? rho vel mat-id]
+    (let [dm @(PyramidBlas64.dim blas)]
+      (when (and (>= vx 0) (and (>= vy 0) (and (>= vz 0) (and (< vx dm) (and (< vy dm) (< vz dm))))))
+        (let [bx  (/ vx 4) by (/ vy 4) bz (/ vz 4)
+              pid (unfold-brick! blas ring-pool bx by bz)]
+          (when (> pid 0)
+            (let [bit (PyramidBlas64.local-bit vx vy vz)]
+              (clbm-write-slot-cell-c
+                (cslab-arr-ptr (PyramidBlas64.headers blas))
+                (RingPool.raw-ptr ring-pool)
+                pid bit is-solid?
+                rho @(Vector3.x vel) @(Vector3.y vel) @(Vector3.z vel)
+                mat-id)))))))
+
+  ;; Stamp a `u64` `solid_lo/hi` bitmask obstacle sphere (unfolding only bricks intersected by the obstacle!)
+  (defn mark-solid-sphere! [blas ring-pool cx cy cz rad]
+    (let [dm @(PyramidBlas64.dim blas)
+          x0 (max 0 (Double.to-int (Double.floor (- cx (+ rad 1.0)))))
+          y0 (max 0 (Double.to-int (Double.floor (- cy (+ rad 1.0)))))
+          z0 (max 0 (Double.to-int (Double.floor (- cz (+ rad 1.0)))))
+          x1 (min (- dm 1) (Double.to-int (Double.ceil (+ cx (+ rad 1.0)))))
+          y1 (min (- dm 1) (Double.to-int (Double.ceil (+ cy (+ rad 1.0)))))
+          z1 (min (- dm 1) (Double.to-int (Double.ceil (+ cz (+ rad 1.0)))))
+          r2 (* rad rad)
+          zv (Vector3.init 0.0 0.0 0.0)]
+      (for [vz z0 (+ z1 1)]
+        (for [vy y0 (+ y1 1)]
+          (for [vx x0 (+ x1 1)]
+            (let [dx (- (+ (Double.from-int vx) 0.5) cx)
+                  dy (- (+ (Double.from-int vy) 0.5) cy)
+                  dz (- (+ (Double.from-int vz) 0.5) cz)]
+              (when (<= (+ (* dx dx) (+ (* dy dy) (* dz dz))) r2)
+                (set-voxel-state! blas ring-pool vx vy vz true 1.0 &zv 1))))))))
+
+  ;; Inject a smooth cosine spherical acoustic/momentum pulse into non-solid voxels (unfolding only touched bricks!)
+  (defn inject-sphere-pulse! [blas ring-pool cx cy cz rad drho vel mat-id]
+    (let [dm @(PyramidBlas64.dim blas)
+          x0 (max 0 (Double.to-int (Double.floor (- cx (+ rad 1.0)))))
+          y0 (max 0 (Double.to-int (Double.floor (- cy (+ rad 1.0)))))
+          z0 (max 0 (Double.to-int (Double.floor (- cz (+ rad 1.0)))))
+          x1 (min (- dm 1) (Double.to-int (Double.ceil (+ cx (+ rad 1.0)))))
+          y1 (min (- dm 1) (Double.to-int (Double.ceil (+ cy (+ rad 1.0)))))
+          z1 (min (- dm 1) (Double.to-int (Double.ceil (+ cz (+ rad 1.0)))))]
+      (for [vz z0 (+ z1 1)]
+        (for [vy y0 (+ y1 1)]
+          (for [vx x0 (+ x1 1)]
+            (let [dx (- (+ (Double.from-int vx) 0.5) cx)
+                  dy (- (+ (Double.from-int vy) 0.5) cy)
+                  dz (- (+ (Double.from-int vz) 0.5) cz)
+                  d  (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz))))]
+              (when (<= d rad)
+                (let [w  (* 0.5 (+ 1.0 (Double.cos (* 3.141592653589793 (/ d (max 0.1 rad))))))
+                      r  (+ 1.0 (* drho w))
+                      sv (Vector3.init (* @(Vector3.x vel) w)
+                                       (* @(Vector3.y vel) w)
+                                       (* @(Vector3.z vel) w))]
+                  (set-voxel-state! blas ring-pool vx vy vz false r &sv mat-id)))))))))
+
+  ;; Dynamically unfold `FOLD_BIT` frontier bricks neighboring an approaching acoustic/vortex wavefront!
+  (defn wake-frontier! [blas ring-pool wake-eps]
+    (let [dm   @(PyramidBlas64.dim blas)
+          bd   @(PyramidBlas64.bdim blas)
+          nb   (* (* bd bd) bd)
+          wbuf (Array.replicate nb &0)
+          cnt  (clbm-find-wake-c
+                 dm bd
+                 (cslab-arr-ptr (PyramidBlas64.dir blas))
+                 (cslab-arr-ptr (PyramidBlas64.headers blas))
+                 (RingPool.raw-ptr ring-pool)
+                 wake-eps
+                 (cblas-int-arr-ptr &wbuf)
+                 nb)
+          woken 0]
+      (do
+        (for [k 0 cnt]
+          (let [bi  @(Array.unsafe-nth &wbuf k)
+                bx  (Int.mod bi bd)
+                by  (Int.mod (/ bi bd) bd)
+                bz  (/ bi (* bd bd))
+                pid (unfold-brick! blas ring-pool bx by bz)]
+            (when (> pid 0)
+              (set! woken (+ woken 1)))))
+        woken)))
+
+  ;; Recycle calm unfolded bricks (`|rho - rho_avg| <= calm-eps`, `|u| <= calm-eps`, `solid == 0`) back to `FOLD_BIT`!
+  (defn try-fold-calm-bricks! [blas ring-pool calm-eps]
+    (let [bd     @(PyramidBlas64.bdim blas)
+          z      (u32-z)
+          p30    [(u32-z)]
+          folded 0]
+      (do
+        (for [bz 0 bd]
+          (for [by 0 bd]
+            (for [bx 0 bd]
+              (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+                    slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                (when (and (not (Uint32.= slot z)) (not (cblas-fold? slot)))
+                  (let [pid (cblas-payload-int slot)
+                        ok  (clbm-can-fold-calm-c
+                              (cslab-arr-ptr (PyramidBlas64.headers blas))
+                              (RingPool.raw-ptr ring-pool)
+                              pid calm-eps
+                              (cslab-arr-ptr &p30))]
+                    (when (/= ok 0)
+                      (do
+                        (PyramidBlas64.set-folded-brick! blas ring-pool bx by bz @(Array.unsafe-nth &p30 0))
+                        (set! folded (+ folded 1))))))))))
+        folded)))
+
+  ;; Step all active bricks by 1 `D3Q19` Smagorinsky-BGK + 18-link bounce-back + Shan-Chen step;
+  ;; returns exact Newton's 3rd Law hydrodynamic force `(Vector3 Double)` on `solid_lo/hi` walls!
+  (defn step! [blas ring-pool tau-0 c-smag g-shan-chen body-force wake-eps]
+    (let [wf [0.0 0.0 0.0]]
+      (do
+        (when (> wake-eps 0.0)
+          (ignore (wake-frontier! blas ring-pool wake-eps)))
+        (clbm-step-sparse-c
+          @(PyramidBlas64.dim blas)
+          @(PyramidBlas64.bdim blas)
+          (cslab-arr-ptr (PyramidBlas64.dir blas))
+          (cslab-arr-ptr (PyramidBlas64.headers blas))
+          (RingPool.raw-ptr ring-pool)
+          tau-0 c-smag g-shan-chen
+          @(Vector3.x body-force) @(Vector3.y body-force) @(Vector3.z body-force)
+          (cblas-dbl-arr-ptr &wf))
+        (Vector3.init @(Array.unsafe-nth &wf 0)
+                      @(Array.unsafe-nth &wf 1)
+                      @(Array.unsafe-nth &wf 2)))))
+
+  (defn total-mass [blas ring-pool]
+    (clbm-sum-mass-c
+      @(PyramidBlas64.dim blas)
+      @(PyramidBlas64.bdim blas)
+      (cslab-arr-ptr (PyramidBlas64.dir blas))
+      (cslab-arr-ptr (PyramidBlas64.headers blas))
+      (RingPool.raw-ptr ring-pool)))
+
+  (defn max-vorticity [blas ring-pool]
+    (clbm-max-vorticity-c
+      @(PyramidBlas64.dim blas)
+      @(PyramidBlas64.bdim blas)
+      (cslab-arr-ptr (PyramidBlas64.dir blas))
+      (cslab-arr-ptr (PyramidBlas64.headers blas))
+      (RingPool.raw-ptr ring-pool)))
+
+  (defn read-moments [blas ring-pool vx vy vz]
+    (let [out4 [1.0 0.0 0.0 0.0]]
+      (do
+        (clbm-read-moments-c
+          @(PyramidBlas64.dim blas)
+          @(PyramidBlas64.bdim blas)
+          (cslab-arr-ptr (PyramidBlas64.dir blas))
+          (cslab-arr-ptr (PyramidBlas64.headers blas))
+          (RingPool.raw-ptr ring-pool)
+          vx vy vz
+          (cblas-dbl-arr-ptr &out4))
+        out4)))
+)

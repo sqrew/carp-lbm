@@ -1,0 +1,9 @@
+;; =============================================================================
+;; carp-lbm / carp-lbm.carp
+;; Sparse Folded-Brick `D3Q19` Lattice Boltzmann & `FVM <-> LBM` Multiscale Coupler
+;;   - `lbm_solver.carp` : `LbmCodec`, `LbmCoupler`, & `SparseLbm64` (`PyramidBlas64` + `RingPool`)
+;;   - `lbm_wgsl.carp`   : Dawn/Tint-strict WebGPU WGSL `D3Q19` & Hybrid `FVM <-> LBM` generators
+;; =============================================================================
+
+(load "lbm_solver.carp")
+(load "lbm_wgsl.carp")
